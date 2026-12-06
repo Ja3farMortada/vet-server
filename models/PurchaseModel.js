@@ -1,5 +1,6 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
+const StockGuard = require("./StockGuard");
 // const moment = require("moment");
 const moment = require("moment-timezone");
 
@@ -110,38 +111,27 @@ class PurchaseOrders {
             let product_ids = [];
             let added_products_costs = [];
 
-            if (items.length > 0) {
-                let queries = "";
-                let product_id = null;
-                let variant_id = null;
-                let quantity = null;
-                let params = [];
+            items.forEach((element) => {
+                if (element.stock_management == 1) {
+                    product_ids.push(element["product_id"]);
+                    added_products_costs.push({
+                        product_id: element["product_id"],
+                        quantity: element["quantity"],
+                        unit_cost: element["unit_price"],
+                    });
+                }
+            });
 
-                items.forEach((element) => {
-                    if (element.stock_management == 1) {
-                        product_id = element["product_id"];
-                        variant_id = element["variant_id"] || null;
-                        product_ids.push(product_id);
-                        quantity = element["quantity"];
-
-                        added_products_costs.push({
-                            product_id,
-                            quantity,
-                            unit_cost: element["unit_price"],
-                        });
-                        params = params.concat([
-                            product_id,
-                            variant_id,
-                            quantity,
-                            order_id,
-                            invoice_number,
-                        ]);
-                        //add order_items to inventory transactions
-                        queries += `INSERT INTO inventory_transactions (product_id_fk, variant_id, quantity, transaction_type, order_id_fk, transaction_notes) VALUES (?, ?, ?, 'SUPPLY', ?, ?);`;
-                    }
-                });
-                await connection.query(queries, params);
-            }
+            // put supplied qty into stock (stock managed items only)
+            const movements = await StockGuard.toMovements(connection, items, 1);
+            await StockGuard.guard(connection, movements);
+            await StockGuard.insertMovements(
+                connection,
+                movements,
+                "SUPPLY",
+                order_id,
+                invoice_number,
+            );
 
             if (product_ids.length > 0) {
                 //calculate avg cost and new unit_cost for each item
@@ -272,37 +262,37 @@ class PurchaseOrders {
             );
             if (!orderCheck) throw new Error("Order not found");
 
-            // add deleted items to inventory transactions
+            // replace the invoice's stock movements with the edited lines
+            const previous = await StockGuard.currentMovements(
+                connection,
+                order_id,
+                "SUPPLY"
+            );
+            const movements = await StockGuard.toMovements(connection, items, 1);
+            await StockGuard.guard(connection, movements, previous);
+
             await connection.query(
                 `DELETE FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'SUPPLY'`,
                 [order_id]
             );
-
-            // update inventory qty for deleted items
-            let inventoryQueries = "";
-            let product_id = null;
-            let variant_id = null;
-            let quantity = null;
+            await StockGuard.insertMovements(
+                connection,
+                movements,
+                "SUPPLY",
+                order_id,
+                orderCheck.invoice_number
+            );
 
             let product_ids = [];
             let added_products_costs = [];
-            //add order_items to inventory transactions
             items.forEach((element) => {
-                product_id = element.product_id;
-                variant_id = element["variant_id"] || null;
-                quantity = element.quantity;
-                product_ids.push(product_id);
-
+                product_ids.push(element.product_id);
                 added_products_costs.push({
-                    product_id,
-                    quantity,
+                    product_id: element.product_id,
+                    quantity: element.quantity,
                     unit_cost: element["unit_price"],
                 });
-
-                // update inventory
-                inventoryQueries += `INSERT INTO inventory_transactions (product_id_fk, variant_id, transaction_type, quantity, order_id_fk, transaction_notes) VALUES (${product_id}, ${variant_id}, 'SUPPLY', ${quantity}, ${order_id}, '${orderCheck.invoice_number}');`;
             });
-            await connection.query(inventoryQueries);
 
             //delete voucher and items
             let deleteVoucherQuery = `DELETE FROM journal_vouchers WHERE journal_id = ?`;
@@ -485,6 +475,15 @@ class PurchaseOrders {
             // 	`INSERT INTO inventory_transactions (product_id_fk, transaction_type, quantity, order_id_fk, transaction_notes) SELECT product_id_fk, 'DELETE', -quantity, order_id_fk, '${orderCheck.invoice_number}' FROM purchase_order_items WHERE order_id_fk = ?`,
             // 	[order_id]
             // );
+
+            // supplied qty leaves stock; a deleted expiry date it went to is
+            // restored so the (now negative) stock stays visible
+            const previous = await StockGuard.currentMovements(
+                connection,
+                order_id,
+                "SUPPLY"
+            );
+            await StockGuard.guard(connection, [], previous);
 
             // delete from inventory transactions
             await connection.query(

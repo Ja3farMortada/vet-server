@@ -17,8 +17,8 @@ exports.updateVariant = async (req, res, next) => {
 	try {
 		let data = req.body;
 
-		await Variant.update(data);
-		let [product] = await Product.getById(data.product_id_fk);
+		const product_id = await Variant.update(data);
+		let [product] = await Product.getById(product_id);
 		res.status(201).send(product);
 	} catch (error) {
 		next(error);

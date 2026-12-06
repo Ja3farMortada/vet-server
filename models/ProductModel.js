@@ -1,5 +1,7 @@
 const pool = require("../config/database");
 const moment = require("moment-timezone");
+const StockGuard = require("./StockGuard");
+const { StockRuleError } = StockGuard;
 
 class Product {
     // get all products
@@ -255,7 +257,8 @@ class Product {
 							FROM inventory_transactions
 							GROUP BY variant_id
 						) vt ON V.variant_id = vt.variant_id
-						WHERE V.product_id_fk = P.product_id)
+						WHERE V.product_id_fk = P.product_id
+						AND V.is_deleted = 0)
 						ELSE NULL
 					END AS variants_records
 		
@@ -309,7 +312,9 @@ class Product {
                 product
             );
 
-            if (data.stock_management && data.quantity) {
+            // An expiry-date product has no date yet, so it starts at 0:
+            // its stock is added per expiry date (supply / correct qty).
+            if (data.stock_management && !data.has_variants && data.quantity) {
                 await connection.query(
                     `INSERT INTO inventory_transactions (product_id_fk, quantity, transaction_type, transaction_notes) VALUES (?, ?, 'ADD', 'Initial Quantity');`,
                     [rows.insertId, data.quantity]
@@ -347,11 +352,28 @@ class Product {
                 has_variants: data.has_variants || false,
             };
 
+            const [[current]] = await connection.query(
+                `SELECT has_variants FROM products WHERE product_id = ? FOR UPDATE`,
+                [data.product_id]
+            );
+            if (!current) throw new StockRuleError("Product not found");
+
             // update product table
             await connection.query(
                 `UPDATE products SET ? WHERE product_id = ?`,
                 [product, data.product_id]
             );
+
+            // Turning expiry dates ON: the existing stock is not on any date,
+            // so it is zeroed first (and any old date left from a previous
+            // time expiry dates were on). Stock is then added per date.
+            if (product.has_variants && current.has_variants != 1) {
+                await this.#zeroStock(
+                    connection,
+                    data.product_id,
+                    "Stock reset: expiry dates enabled"
+                );
+            }
 
             // commit transaction
             await connection.commit();
@@ -415,22 +437,79 @@ class Product {
         }
     }
 
+    /**
+     * Inserts the rows that bring every date (and the undated part) of a
+     * product back to 0, so its total stock becomes 0.
+     */
+    static async #zeroStock(connection, product_id, note) {
+        const [groups] = await connection.query(
+            `SELECT variant_id, SUM(quantity) AS quantity
+             FROM inventory_transactions
+             WHERE product_id_fk = ?
+             GROUP BY variant_id
+             HAVING SUM(quantity) <> 0`,
+            [product_id]
+        );
+        if (!groups.length) return;
+
+        moment.tz.setDefault("Asia/Beirut");
+        const now = moment().format(`YYYY-MM-DD HH:mm:ss`);
+        await connection.query(
+            `INSERT INTO inventory_transactions
+                (product_id_fk, variant_id, quantity, transaction_type, transaction_notes, transaction_datetime)
+             VALUES ?`,
+            [
+                groups.map((g) => [
+                    product_id,
+                    g.variant_id,
+                    -Number(g.quantity),
+                    Number(g.quantity) > 0 ? "REMOVE" : "ADD",
+                    note,
+                    now,
+                ]),
+            ]
+        );
+    }
+
     // update stock qty manually
     static async updateStock(data) {
-        if (data.transaction_type === "REMOVE") {
-            data.quantity = -data.quantity;
+        const quantity = Number(data.quantity);
+        if (!(quantity > 0)) {
+            throw new StockRuleError("Quantity must be greater than 0.");
+        }
+        if (!["ADD", "REMOVE"].includes(data.transaction_type)) {
+            throw new StockRuleError("Choose Add or Remove.");
         }
 
-        if (!data.variant_id) {
-            delete data.variant_id;
+        const signed = data.transaction_type === "REMOVE" ? -quantity : quantity;
+
+        // products with expiry dates may only change stock on one of them
+        const movements = await StockGuard.toMovements(
+            pool,
+            [
+                {
+                    product_id: data.product_id_fk,
+                    variant_id: data.variant_id,
+                    quantity: signed,
+                },
+            ],
+            1
+        );
+        if (!movements.length) {
+            throw new StockRuleError("This product has no stock management.");
         }
+        await StockGuard.guard(pool, movements);
 
         moment.tz.setDefault("Asia/Beirut");
 
-        data.transaction_datetime = moment().format(`YYYY-MM-DD HH:mm:ss`);
-
-        let query = `INSERT INTO inventory_transactions SET ?`;
-        await pool.query(query, data);
+        await pool.query(`INSERT INTO inventory_transactions SET ?`, {
+            product_id_fk: movements[0].product_id,
+            variant_id: movements[0].variant_id,
+            quantity: movements[0].quantity,
+            transaction_type: data.transaction_type,
+            transaction_notes: data.transaction_notes,
+            transaction_datetime: moment().format(`YYYY-MM-DD HH:mm:ss`),
+        });
     }
 
     static async getHistoryById(id) {

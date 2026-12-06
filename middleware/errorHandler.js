@@ -27,7 +27,13 @@ const errorHandler = (err, req, res, next) => {
 		}
 	});
 
-	if (err.errno === 1062) {
+	// Rule violations raised on purpose (e.g. StockRuleError) carry a 4xx
+	// status and a message meant for the user. Both keys are sent because the
+	// frontend reads either `error.message` or `error.error` depending on the
+	// screen.
+	if (err.status >= 400 && err.status < 500) {
+		res.status(err.status).json({ message: err.message, error: err.message });
+	} else if (err.errno === 1062) {
 		res.status(400).send(err.sqlMessage);
 	} else {
 		res.status(500).json({ error: "Internal Server Error" });

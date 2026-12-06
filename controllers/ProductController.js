@@ -20,7 +20,7 @@ exports.getDeletedProducts = async (req, res, next) => {
     }
 };
 
-exports.getByCategory = async (req, res) => {
+exports.getByCategory = async (req, res, next) => {
     try {
         let category_id = req.params.category_id;
         let result = await Product.getByCategory(category_id);
@@ -30,7 +30,7 @@ exports.getByCategory = async (req, res) => {
     }
 };
 
-exports.getByBarcode = async (req, res) => {
+exports.getByBarcode = async (req, res, next) => {
     try {
         let barcode = req.params.barcode;
         let [result] = await Product.getByBarcode(barcode);

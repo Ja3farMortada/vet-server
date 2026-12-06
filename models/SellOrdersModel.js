@@ -1,6 +1,7 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
 const History = require("./HistoryModel");
+const StockGuard = require("./StockGuard");
 // const moment = require("moment");
 const moment = require("moment-timezone");
 
@@ -154,35 +155,16 @@ class SellOrders {
                 [invoice_map],
             );
 
-            // modify qty for stock managed items
-
-            if (items.length > 0) {
-                let queries = "";
-                let product_id = null;
-                let variant_id = null;
-                let quantity = null;
-                let params = [];
-
-                items.forEach((element) => {
-                    if (element.stock_management == 1) {
-                        product_id = element["product_id"];
-                        variant_id = element["variant_id"] || null;
-                        quantity = element["quantity"];
-                        params = params.concat([
-                            product_id,
-                            variant_id,
-                            quantity,
-                            order_id,
-                            invoice_number,
-                        ]);
-                        //add order_items to inventory transactions
-                        queries += `INSERT INTO inventory_transactions (product_id_fk, variant_id, quantity, transaction_type, order_id_fk, transaction_notes) VALUES (?, ?, -?, 'SALE', ?, ?);`;
-                    }
-                });
-                if (queries) {
-                    await connection.query(queries, params);
-                }
-            }
+            // take sold qty out of stock (stock managed items only)
+            const movements = await StockGuard.toMovements(connection, items, -1);
+            await StockGuard.guard(connection, movements);
+            await StockGuard.insertMovements(
+                connection,
+                movements,
+                "SALE",
+                order_id,
+                invoice_number,
+            );
 
             if (payment) {
                 payment.payment_date = moment(payment.payment_date)
@@ -287,28 +269,26 @@ class SellOrders {
                 wasDebt = true;
             }
 
-            // delete items from inventory transactions
+            // replace the invoice's stock movements with the edited lines
+            const previous = await StockGuard.currentMovements(
+                connection,
+                order_id,
+                "SALE",
+            );
+            const movements = await StockGuard.toMovements(connection, items, -1);
+            await StockGuard.guard(connection, movements, previous);
+
             await connection.query(
                 `DELETE FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'SALE'`,
                 [order_id],
             );
-
-            // update inventory qty for deleted items
-            let inventoryQueries = "";
-            let product_id = null;
-            let variant_id = null;
-            let quantity = null;
-
-            // add order_items to inventory transactions
-            items.forEach((element) => {
-                product_id = element.product_id;
-                variant_id = element["variant_id"] || null;
-                quantity = element.quantity;
-
-                // update inventory
-                inventoryQueries += `INSERT INTO inventory_transactions (product_id_fk, variant_id, transaction_type, quantity, order_id_fk, transaction_notes) VALUES (${product_id}, ${variant_id}, 'SALE', -${quantity}, ${order_id}, '${orderCheck.invoice_number}');`;
-            });
-            await connection.query(inventoryQueries);
+            await StockGuard.insertMovements(
+                connection,
+                movements,
+                "SALE",
+                order_id,
+                orderCheck.invoice_number,
+            );
 
             // if (orderCheck.customer_id && orderCheck.journal_voucher_id) {
             //delete voucher and items
@@ -497,6 +477,15 @@ class SellOrders {
                 [order_id],
             );
             if (!orderCheck) throw new Error("Order not found");
+
+            // sold qty goes back to stock; a deleted expiry date it came
+            // from is restored so that stock stays visible
+            const previous = await StockGuard.currentMovements(
+                connection,
+                order_id,
+                "SALE",
+            );
+            await StockGuard.guard(connection, [], previous);
 
             await connection.query(
                 `DELETE FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'SALE'`,

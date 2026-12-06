@@ -1,6 +1,7 @@
 const pool = require("../config/database");
 const moment = require("moment-timezone");
 const Accounts = require("./AccountsModel");
+const StockGuard = require("./StockGuard");
 
 moment.tz.setDefault("Asia/Beirut");
 
@@ -219,22 +220,21 @@ class ReturnModel {
      * Returned goods go BACK into stock: positive quantity, type 'RETURN'.
      * Linked by order_id_fk so an edit/delete can reverse them precisely.
      */
-    static async #addInventory(connection, order_id, invoice_number, items) {
-        const stocked = (items || []).filter((i) => i.stock_management == 1);
-        if (!stocked.length) return;
-
-        const rows = stocked.map((item) => [
-            item.product_id,
-            item.variant_id ?? null,
-            item.quantity,
+    static async #addInventory(
+        connection,
+        order_id,
+        invoice_number,
+        items,
+        previous = [],
+    ) {
+        const movements = await StockGuard.toMovements(connection, items, 1);
+        await StockGuard.guard(connection, movements, previous);
+        await StockGuard.insertMovements(
+            connection,
+            movements,
+            "RETURN",
             order_id,
             invoice_number,
-        ]);
-        await connection.query(
-            `INSERT INTO inventory_transactions
-                (product_id_fk, variant_id, quantity, transaction_type, order_id_fk, transaction_notes)
-             VALUES ?`,
-            [rows.map((r) => [r[0], r[1], r[2], "RETURN", r[3], r[4]])],
         );
     }
 
@@ -329,6 +329,13 @@ class ReturnModel {
             );
             if (!existing) throw new Error("Return not found");
 
+            // the stock rows being replaced, so the expiry-date guard only
+            // judges lines the edit actually changed
+            const previousStock = await StockGuard.currentMovements(
+                connection,
+                order_id,
+                "RETURN",
+            );
             await this.#clearInventory(connection, order_id);
             await this.#clearJournal(connection, existing.journal_voucher_id);
             await this.#clearJournal(connection, existing.refund_voucher_id);
@@ -392,7 +399,13 @@ class ReturnModel {
             );
 
             await this.#insertItems(connection, order_id, items);
-            await this.#addInventory(connection, order_id, next.invoice_number, items);
+            await this.#addInventory(
+                connection,
+                order_id,
+                next.invoice_number,
+                items,
+                previousStock,
+            );
 
             await connection.commit();
             return { order_id, invoice_number: next.invoice_number };
@@ -416,6 +429,13 @@ class ReturnModel {
             );
             if (!existing) throw new Error("Return not found");
 
+            // returned qty leaves stock; a deleted expiry date it went to is
+            // restored so the stock stays visible
+            await StockGuard.guard(
+                connection,
+                [],
+                await StockGuard.currentMovements(connection, order_id, "RETURN"),
+            );
             await this.#clearInventory(connection, order_id);
             await this.#clearJournal(connection, existing.journal_voucher_id);
             await this.#clearJournal(connection, existing.refund_voucher_id);
