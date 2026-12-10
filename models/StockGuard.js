@@ -183,11 +183,20 @@ async function insertMovements(connection, movements, type, orderId, notes) {
     );
 }
 
-/** Stock of one expiry date (sum of its ledger rows). */
+/**
+ * Stock of one expiry date: only its own product's rows. A line once saved
+ * with this date by mistake under another product is that product's stock,
+ * not this date's (counting it once made a date look empty while its product
+ * still had stock on it, so it could be deleted).
+ */
 async function variantQuantity(connection, variantId) {
     const [[row]] = await connection.query(
-        `SELECT COALESCE(SUM(quantity), 0) AS quantity
-         FROM inventory_transactions WHERE variant_id = ?`,
+        `SELECT COALESCE(SUM(T.quantity), 0) AS quantity
+         FROM inventory_transactions T
+         JOIN products_variants V
+             ON V.variant_id = T.variant_id
+             AND V.product_id_fk = T.product_id_fk
+         WHERE T.variant_id = ?`,
         [variantId],
     );
     return Number(row.quantity);

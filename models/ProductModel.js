@@ -3,70 +3,76 @@ const moment = require("moment-timezone");
 const StockGuard = require("./StockGuard");
 const { StockRuleError } = StockGuard;
 
+/*
+ * Stock quantities.
+ *
+ * Product total: every stock row of the product EXCEPT rows on a deleted
+ * expiry date. A date can only be deleted once it holds no stock, so anything
+ * still on a deleted date is leftover from before that rule and must not count.
+ *
+ * Date quantity: only the rows of the date's own product. A line once saved
+ * with another product's date (scan-while-picking bug) must not change this
+ * date's quantity, or the date can look empty while its product still counts
+ * stock on it (how product 893's date was deleted with 1 bag on it).
+ */
+const STOCK_TYPES = `'SUPPLY','RETURN','DELETE','ADD','REMOVE','SALE','DISPOSE','DELIVER'`;
+
+const PRODUCT_QTY_SQL = `
+    SELECT T.product_id_fk, SUM(T.quantity) AS quantity
+    FROM inventory_transactions T
+    LEFT JOIN products_variants DV ON DV.variant_id = T.variant_id
+    WHERE T.transaction_type IN (${STOCK_TYPES})
+    AND (T.variant_id IS NULL OR DV.is_deleted = 0)
+    GROUP BY T.product_id_fk`;
+
+const VARIANT_QTY_SQL = `
+    SELECT T.variant_id, T.product_id_fk, SUM(T.quantity) AS quantity
+    FROM inventory_transactions T
+    WHERE T.variant_id IS NOT NULL
+    AND T.transaction_type IN (${STOCK_TYPES})
+    GROUP BY T.variant_id, T.product_id_fk`;
+
+/** Products with their total qty and their live expiry dates (+ qty each). */
+const PRODUCTS_SQL = (where) => `SELECT
+        P.*,
+        C.category_id,
+        C.group_id_fk,
+        C.category_name,
+        G.group_id,
+        G.group_name,
+        COALESCE(t.quantity, 0) AS quantity,
+
+        CASE WHEN P.has_variants = 1 THEN (
+            SELECT JSON_ARRAYAGG(
+                JSON_OBJECT(
+                    'variant_id', V.variant_id,
+                    'product_id_fk', V.product_id_fk,
+                    'expiry_date', V.expiry_date,
+                    'variant_quantity', COALESCE(vt.quantity, 0),
+                    'is_deleted', V.is_deleted
+                )
+            )
+            FROM products_variants V
+            LEFT JOIN (${VARIANT_QTY_SQL}) vt
+                ON vt.variant_id = V.variant_id
+                AND vt.product_id_fk = V.product_id_fk
+            WHERE V.product_id_fk = P.product_id
+            AND V.is_deleted = 0)
+            ELSE NULL
+        END AS variants_records
+
+    FROM products P
+    LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
+    LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
+    LEFT JOIN (${PRODUCT_QTY_SQL}) t ON P.product_id = t.product_id_fk
+    WHERE P.is_deleted = 0
+    ${where}
+    ORDER BY P.product_id ASC;`;
+
 class Product {
     // get all products
     static async getAll() {
-        const query = `SELECT
-					P.*,
-					C.category_id,
-					C.group_id_fk,
-        			C.category_name,
-					G.group_id,
-					G.group_name,
-              		COALESCE(t.quantity, 0) AS quantity,
-							
-					CASE WHEN P.has_variants = 1 THEN (
-						SELECT JSON_ARRAYAGG(
-								JSON_OBJECT(
-										'variant_id', V.variant_id,
-										'product_id_fk', V.product_id_fk,
-										'expiry_date', V.expiry_date,
-										'variant_quantity', COALESCE(vt.quantity, 0),
-										'is_deleted', V.is_deleted
-								)
-						)
-						FROM products_variants V
-						LEFT JOIN (
-							SELECT 
-								variant_id,
-								SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-							FROM inventory_transactions
-							GROUP BY variant_id
-						) vt ON V.variant_id = vt.variant_id
-						WHERE V.product_id_fk = P.product_id
-						AND V.is_deleted = 0)
-						ELSE NULL
-					END AS variants_records
-		
-        		FROM products P
-	
-        		LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
-				LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
-        		LEFT JOIN (
-        			SELECT
-						COALESCE(product_id_fk, NULL) AS product_id_fk,
-        				SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-        			FROM inventory_transactions
-        			GROUP BY product_id_fk
-        		) t ON P.product_id = t.product_id_fk
-        		WHERE P.is_deleted = 0
-        		ORDER BY P.product_id ASC;`;
-
-        const [result] = await pool.query(query);
+        const [result] = await pool.query(PRODUCTS_SQL(""));
         return result;
     }
 
@@ -92,65 +98,7 @@ class Product {
     // get by category_id
     static async getByCategory(category_id) {
         const [rows] = await pool.query(
-            `SELECT
-					P.*,
-	    			C.category_id,
-					C.group_id_fk,
-        			C.category_name,
-					G.group_id,
-					G.group_name,
-	          		COALESCE(t.quantity, 0) AS quantity,
-
-					CASE WHEN P.has_variants = 1 THEN (
-						SELECT JSON_ARRAYAGG(
-								JSON_OBJECT(
-										'variant_id', V.variant_id,
-										'product_id_fk', V.product_id_fk,
-										'expiry_date', V.expiry_date,
-										'variant_quantity', COALESCE(vt.quantity, 0)
-								)
-						)
-						FROM products_variants V
-						LEFT JOIN (
-							SELECT
-								variant_id,
-								SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-							FROM inventory_transactions
-							GROUP BY variant_id
-						) vt ON V.variant_id = vt.variant_id
-						WHERE V.product_id_fk = P.product_id
-						AND V.is_deleted = 0)
-						ELSE NULL
-					END AS variants_records
-
-	    		FROM products P
-
-	    		LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
-				LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
-	    		LEFT JOIN (
-	    			SELECT
-						COALESCE(product_id_fk, NULL) AS product_id_fk,
-	    				SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-	    				+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-	    				+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-	    				+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-	    				+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-	    				+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-	    			FROM inventory_transactions
-	    			GROUP BY product_id_fk
-	    		) t ON P.product_id = t.product_id_fk
-	    		WHERE P.is_deleted = 0
-				AND P.category_id_fk = ?
-	    		ORDER BY P.product_id ASC;`,
+            PRODUCTS_SQL("AND P.category_id_fk = ?"),
             [category_id]
         );
         return rows;
@@ -158,133 +106,16 @@ class Product {
 
     // get by product_id
     static async getById(product_id) {
-        const [rows] = await pool.query(
-            `SELECT
-					P.*,
-        			C.category_id,
-					C.group_id_fk,
-        			C.category_name,
-					G.group_id,
-					G.group_name,
-              		COALESCE(t.quantity, 0) AS quantity,
-							
-					CASE WHEN P.has_variants = 1 THEN (
-						SELECT JSON_ARRAYAGG(
-								JSON_OBJECT(
-										'variant_id', V.variant_id,
-										'product_id_fk', V.product_id_fk,
-										'expiry_date', V.expiry_date,
-										'variant_quantity', COALESCE(vt.quantity, 0)
-								)
-						)
-						FROM products_variants V
-						LEFT JOIN (
-							SELECT 
-								variant_id,
-								SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-							FROM inventory_transactions
-							GROUP BY variant_id
-						) vt ON V.variant_id = vt.variant_id
-						WHERE V.product_id_fk = P.product_id
-						AND V.is_deleted = 0)
-						ELSE NULL
-					END AS variants_records
-		
-        		FROM products P
-	
-        		LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
-				LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
-        		LEFT JOIN (
-        			SELECT
-						COALESCE(product_id_fk, NULL) AS product_id_fk,
-        				SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-        			FROM inventory_transactions
-        			GROUP BY product_id_fk
-        		) t ON P.product_id = t.product_id_fk
-        		WHERE P.is_deleted = 0
-				AND P.product_id = ?
-        		ORDER BY P.product_id ASC;`,
-            [product_id]
-        );
+        const [rows] = await pool.query(PRODUCTS_SQL("AND P.product_id = ?"), [
+            product_id,
+        ]);
         return rows;
     }
 
     static async getByBarcode(barcode) {
-        const [rows] = await pool.query(
-            `SELECT
-					P.*,
-        			C.category_id,
-					C.group_id_fk,
-        			C.category_name,
-					G.group_id,
-					G.group_name,
-              		COALESCE(t.quantity, 0) AS quantity,
-							
-					CASE WHEN P.has_variants = 1 THEN (
-						SELECT JSON_ARRAYAGG(
-								JSON_OBJECT(
-										'variant_id', V.variant_id,
-										'expiry_date', V.expiry_date,
-										'variant_quantity', COALESCE(vt.quantity, 0)
-								)
-						)
-						FROM products_variants V
-						LEFT JOIN (
-							SELECT 
-								variant_id,
-								SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-								+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-							FROM inventory_transactions
-							GROUP BY variant_id
-						) vt ON V.variant_id = vt.variant_id
-						WHERE V.product_id_fk = P.product_id
-						AND V.is_deleted = 0)
-						ELSE NULL
-					END AS variants_records
-		
-        		FROM products P
-	
-        		LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
-				LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
-        		LEFT JOIN (
-        			SELECT
-						COALESCE(product_id_fk, NULL) AS product_id_fk,
-        				SUM(CASE WHEN transaction_type = 'SUPPLY' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'RETURN' THEN quantity ELSE 0 END)
-						+ SUM(CASE WHEN transaction_type = 'DELETE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'ADD' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'REMOVE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'SALE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DISPOSE' THEN quantity ELSE 0 END)
-        				+ SUM(CASE WHEN transaction_type = 'DELIVER' THEN quantity ELSE 0 END) AS quantity
-        			FROM inventory_transactions
-        			GROUP BY product_id_fk
-        		) t ON P.product_id = t.product_id_fk
-        		WHERE P.is_deleted = 0
-				AND P.barcode = ?
-        		ORDER BY P.product_id ASC;`,
-            [barcode]
-        );
+        const [rows] = await pool.query(PRODUCTS_SQL("AND P.barcode = ?"), [
+            barcode,
+        ]);
         return rows;
     }
 
@@ -520,12 +351,14 @@ class Product {
         // LEFT JOIN products_variants V ON V.variant_id = T.variant_id
         // WHERE T.product_id_fk = ? AND T.is_deleted = 0 ORDER BY T.transaction_datetime DESC LIMIT 100`;
 
+        // balance follows the product total: rows on a deleted expiry date
+        // are listed but do not move it
         const query = `SELECT
 			T.*,
 			V.expiry_date,
-			SUM(T.quantity) OVER (
+			SUM(CASE WHEN T.variant_id IS NULL OR V.is_deleted = 0 THEN T.quantity ELSE 0 END) OVER (
 				PARTITION BY T.product_id_fk
-				ORDER BY T.transaction_datetime
+				ORDER BY T.transaction_datetime, T.transaction_id
 				ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
 			) AS balance
 			FROM inventory_transactions T
@@ -583,43 +416,15 @@ class Product {
 
         INNER JOIN products_variants V ON V.product_id_fk = P.product_id
 
-        INNER JOIN (
-            SELECT 
-                variant_id,
-                SUM(
-                    CASE 
-                        WHEN transaction_type IN (
-                            'SUPPLY','RETURN','DELETE','ADD',
-                            'REMOVE','SALE','DISPOSE','DELIVER'
-                        )
-                        THEN quantity 
-                        ELSE 0 
-                    END
-                ) AS quantity
-            FROM inventory_transactions
-            GROUP BY variant_id
-            HAVING quantity > 0
-        ) vt ON vt.variant_id = V.variant_id
+        INNER JOIN (${VARIANT_QTY_SQL}) vt
+            ON vt.variant_id = V.variant_id
+            AND vt.product_id_fk = V.product_id_fk
+            AND vt.quantity > 0
 
         LEFT JOIN products_categories C ON P.category_id_fk = C.category_id
         LEFT JOIN category_groups G ON C.group_id_fk = G.group_id
 
-        LEFT JOIN (
-            SELECT
-                product_id_fk,
-                SUM(
-                    CASE 
-                        WHEN transaction_type IN (
-                            'SUPPLY','RETURN','DELETE','ADD',
-                            'REMOVE','SALE','DISPOSE','DELIVER'
-                        )
-                        THEN quantity 
-                        ELSE 0 
-                    END
-                ) AS quantity
-            FROM inventory_transactions
-            GROUP BY product_id_fk
-        ) t ON t.product_id_fk = P.product_id
+        LEFT JOIN (${PRODUCT_QTY_SQL}) t ON t.product_id_fk = P.product_id
 
         WHERE P.is_deleted = 0
         AND V.is_deleted = 0

@@ -140,7 +140,7 @@ class PurchaseOrders {
                     `SELECT product_id, coalesce(p.avg_cost_usd , unit_cost_usd) avg_cost_usd, unit_cost_usd FROM products p WHERE product_id IN  (${product_ids_str})`
                 );
                 let [product_qty] = await connection.query(
-                    `SELECT product_id_fk,coalesce(sum(quantity),0) qty FROM inventory_transactions it  WHERE product_id_fk IN  (${product_ids_str}) GROUP BY product_id_fk `
+                    `SELECT it.product_id_fk, coalesce(sum(it.quantity),0) qty FROM inventory_transactions it LEFT JOIN products_variants v ON v.variant_id = it.variant_id WHERE it.product_id_fk IN (${product_ids_str}) AND (it.variant_id IS NULL OR v.is_deleted = 0) GROUP BY it.product_id_fk`
                 );
 
                 let products_avg_cost = {};
@@ -406,7 +406,7 @@ class PurchaseOrders {
                     `SELECT product_id, coalesce(p.avg_cost_usd , unit_cost_usd) avg_cost_usd, unit_cost_usd FROM products p WHERE product_id IN  (${product_ids_str})`
                 );
                 let [product_qty] = await connection.query(
-                    `SELECT product_id_fk,coalesce(sum(quantity),0) qty FROM inventory_transactions it  WHERE product_id_fk IN  (${product_ids_str}) GROUP BY product_id_fk `
+                    `SELECT it.product_id_fk, coalesce(sum(it.quantity),0) qty FROM inventory_transactions it LEFT JOIN products_variants v ON v.variant_id = it.variant_id WHERE it.product_id_fk IN (${product_ids_str}) AND (it.variant_id IS NULL OR v.is_deleted = 0) GROUP BY it.product_id_fk`
                 );
 
                 let products_avg_cost = {};
