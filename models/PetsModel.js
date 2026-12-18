@@ -50,9 +50,11 @@ class Pet {
 
     // get by id
     static async getById(id) {
-        const query = `SELECT P.*, A.name, A.phone, A.phone_2, A.address, A.notes AS customer_notes
+        const query = `SELECT P.*, A.name, A.phone, A.phone_2, A.address, A.notes AS customer_notes,
+            DU.first_name AS deceased_marked_by_name
 		FROM pets P
 		LEFT JOIN accounts A ON P.customer_id_fk = A.account_id
+		LEFT JOIN users DU ON DU.user_id = P.deceased_marked_by
 		WHERE P.is_deleted = 0 AND pet_id = ?`;
         let [rows] = await pool.query(query, id);
         return rows;
@@ -60,9 +62,11 @@ class Pet {
 
     // get by uuid
     static async getByUUID(uuid) {
-        const query = `SELECT P.*, A.name, A.phone, A.phone_2, A.address, A.notes AS customer_notes
+        const query = `SELECT P.*, A.name, A.phone, A.phone_2, A.address, A.notes AS customer_notes,
+            DU.first_name AS deceased_marked_by_name
 		FROM pets P
 		LEFT JOIN accounts A ON P.customer_id_fk = A.account_id
+		LEFT JOIN users DU ON DU.user_id = P.deceased_marked_by
 		WHERE P.is_deleted = 0 AND P.uuid = ?`;
         let [rows] = await pool.query(query, uuid);
         return rows;
@@ -212,6 +216,69 @@ class Pet {
         return result.affectedRows;
     }
 
+    // The pet, when it is marked deceased (else undefined). New reminders and
+    // upcoming reservations are refused for it.
+    static async getDeceased(id) {
+        if (!id) return undefined;
+        const [[pet]] = await pool.query(
+            `SELECT pet_id, pet_name, deceased_date FROM pets WHERE pet_id = ? AND is_deceased = 1`,
+            [id],
+        );
+        return pet;
+    }
+
+    /**
+     * Marks the pet deceased. Cannot be undone: all its reminders are deleted
+     * and its upcoming reservations (starting from now on) are deleted the
+     * same way the calendar deletes one. Past reservations, medical history,
+     * media and invoices are kept.
+     */
+    static async markDeceased(id, { date, note, userId }) {
+        moment.tz.setDefault("Asia/Beirut");
+        const now = moment().format("YYYY-MM-DD HH:mm:ss");
+        const connection = await pool.getConnection();
+        try {
+            await connection.beginTransaction();
+
+            const [[pet]] = await connection.query(
+                `SELECT is_deceased FROM pets WHERE pet_id = ? AND is_deleted = 0 FOR UPDATE`,
+                [id],
+            );
+            if (!pet) throw httpError(404, "This profile was not found.");
+            if (pet.is_deceased) {
+                throw httpError(409, "This pet is already marked as deceased.");
+            }
+
+            await connection.query(
+                `UPDATE pets
+                 SET is_deceased = 1, deceased_date = ?, deceased_note = ?,
+                     deceased_marked_at = ?, deceased_marked_by = ?
+                 WHERE pet_id = ?`,
+                [date, note || null, now, userId || null, id],
+            );
+            const [reminders] = await connection.query(
+                `DELETE FROM reminders WHERE pet_id = ?`,
+                [id],
+            );
+            const [reservations] = await connection.query(
+                `UPDATE reservations SET is_deleted = 1
+                 WHERE pet_id = ? AND is_deleted = 0 AND start >= ?`,
+                [id, now],
+            );
+
+            await connection.commit();
+            return {
+                reminders: reminders.affectedRows,
+                reservations: reservations.affectedRows,
+            };
+        } catch (error) {
+            await connection.rollback();
+            throw error;
+        } finally {
+            connection.release();
+        }
+    }
+
     // fetch history
     static async fetchMedicalHistory(pet_id) {
         let query = `SELECT * FROM medical_history WHERE pet_id = ? AND is_deleted = 0 ORDER BY record_datetime DESC`;
@@ -255,6 +322,11 @@ class Pet {
         let query = `UPDATE medical_history SET is_deleted = 1 WHERE record_id = ?`;
         await pool.query(query, id);
     }
+}
+
+// error with an HTTP status, answered as { message } by middleware/errorHandler
+function httpError(status, message) {
+    return Object.assign(new Error(message), { status });
 }
 
 module.exports = Pet;

@@ -21,7 +21,10 @@ const express = require("express");
 const router = express.Router();
 
 const PetsController = require("../controllers/PetsController");
-const { requirePermission } = require("../middleware/permissions");
+const {
+    requirePermission,
+    requireAdminPassword,
+} = require("../middleware/permissions");
 
 const canEditPets = requirePermission("edit_pets");
 
@@ -35,6 +38,8 @@ router.delete("/history/:id", PetsController.deleteMedicalHistory);
 router.post("/search", PetsController.fetchPets);
 router.get("/deleted", PetsController.getDeletedPets); // before "/:uuid"
 router.put("/:id/restore", canEditPets, PetsController.restorePet);
+// admin + password; cannot be undone
+router.put("/:id/deceased", requireAdminPassword, PetsController.markDeceased);
 
 // 🧠 Generic parameter routes LAST
 router.get("/:uuid", PetsController.getByUUID);

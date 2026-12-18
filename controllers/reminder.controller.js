@@ -1,4 +1,14 @@
 const Reminder = require("../models/reminder.model");
+const Pet = require("../models/PetsModel");
+
+// A deceased pet gets no new reminders (its reminders were deleted when it
+// was marked deceased). Returns the error message, or null when allowed.
+const deceasedPetError = async (pet_id) => {
+	const pet = await Pet.getDeceased(pet_id);
+	return pet
+		? `${pet.pet_name} is deceased; reminders can't be added for it.`
+		: null;
+};
 
 // get all
 exports.getAllReminders = async (req, res, next) => {
@@ -22,6 +32,9 @@ exports.createReminder = async (req, res, next) => {
 				.status(400)
 				.json({ error: "reminder_title and due_date are required." });
 		}
+
+		const deceased = await deceasedPetError(data.pet_id);
+		if (deceased) return res.status(400).json({ message: deceased });
 
 		const insertId = await Reminder.create(data);
 		const reminder = await Reminder.getById(insertId);
@@ -47,6 +60,9 @@ exports.updateReminder = async (req, res, next) => {
 				.status(400)
 				.json({ error: "reminder_title and due_date cannot be empty." });
 		}
+
+		const deceased = await deceasedPetError(data.pet_id);
+		if (deceased) return res.status(400).json({ message: deceased });
 
 		const affected = await Reminder.update(id, data);
 		if (!affected) {

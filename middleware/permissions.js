@@ -1,4 +1,5 @@
 const pool = require("../config/database");
+const bcrypt = require("bcryptjs");
 
 /**
  * Allows the request only when the logged-in user has the given permission
@@ -28,4 +29,38 @@ exports.requirePermission = (column) => {
             next(error);
         }
     };
+};
+
+/**
+ * Allows the request only for an admin who re-enters their own password in
+ * the request body ({ password }), for actions that cannot be undone.
+ * user_type and password are read from the database, not the token. The
+ * password is removed from req.body before the route handler runs.
+ * Use after the auth middleware (needs req.user).
+ */
+exports.requireAdminPassword = async (req, res, next) => {
+    try {
+        const password = req.body?.password;
+        if (req.body) delete req.body.password;
+
+        const [[user]] = await pool.query(
+            "SELECT user_type, password FROM users WHERE user_id = ? AND is_deleted = 0",
+            [req.user?.user_id],
+        );
+        if (!user || user.user_type !== "admin") {
+            return res
+                .status(403)
+                .json({ message: "Only admins can do this." });
+        }
+        if (
+            typeof password !== "string" ||
+            !password ||
+            !(await bcrypt.compare(password, user.password))
+        ) {
+            return res.status(403).json({ message: "Incorrect password." });
+        }
+        next();
+    } catch (error) {
+        next(error);
+    }
 };

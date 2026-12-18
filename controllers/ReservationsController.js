@@ -1,5 +1,18 @@
 const Reservation = require("../models/ReservationsModel");
 const moment = require("moment-timezone");
+const Pet = require("../models/PetsModel");
+
+// A deceased pet gets no upcoming reservations (they were deleted when it was
+// marked deceased); its past reservations can still be edited. `start` is
+// "YYYY-MM-DD HH:mm:ss" Beirut time. Returns the error message, or null.
+const deceasedPetError = async (pet_id, start) => {
+    const now = moment.tz("Asia/Beirut").format("YYYY-MM-DD HH:mm:ss");
+    if (!pet_id || start < now) return null;
+    const pet = await Pet.getDeceased(pet_id);
+    return pet
+        ? `${pet.pet_name} is deceased; upcoming reservations can't be booked for it.`
+        : null;
+};
 
 exports.getReservations = async (req, res, next) => {
     try {
@@ -41,6 +54,10 @@ exports.createReservation = async (req, res, next) => {
         moment.tz.setDefault("Asia/Beirut");
         data.start = moment(data.start).format(`YYYY-MM-DD HH:mm:ss`);
         data.end = moment(data.end).format(`YYYY-MM-DD HH:mm:ss`);
+
+        const deceased = await deceasedPetError(data.pet_id, data.start);
+        if (deceased) return res.status(400).json({ message: deceased });
+
         let result = await Reservation.create(data);
         let [added] = await Reservation.getById(result.insertId);
 
@@ -62,6 +79,10 @@ exports.updateReservation = async (req, res, next) => {
         moment.tz.setDefault("Asia/Beirut");
         data.start = moment(data.start).format(`YYYY-MM-DD HH:mm:ss`);
         data.end = moment(data.end).format(`YYYY-MM-DD HH:mm:ss`);
+
+        const deceased = await deceasedPetError(data.pet_id, data.start);
+        if (deceased) return res.status(400).json({ message: deceased });
+
         await Reservation.update(data);
         let [updated] = await Reservation.getById(data.id);
 

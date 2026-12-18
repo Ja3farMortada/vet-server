@@ -1,4 +1,5 @@
 const SellOrders = require("../models/SellOrdersModel");
+const Pet = require("../models/PetsModel");
 
 // add order
 exports.addOrder = async (req, res, next) => {
@@ -8,6 +9,14 @@ exports.addOrder = async (req, res, next) => {
 		const payment = req.body.payment;
 
 		delete order.items;
+
+		// a deceased pet can't be picked on the sell page (edit invoice still can)
+		const deceased = await Pet.getDeceased(order.pet_id);
+		if (deceased) {
+			return res.status(400).json({
+				message: `${deceased.pet_name} is deceased and can't be selected for a new invoice.`,
+			});
+		}
 
 		const result = await SellOrders.addOrder(order, items, payment);
 		const new_order = await SellOrders.getAddedOrderById(result.order);
