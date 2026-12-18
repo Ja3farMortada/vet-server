@@ -76,21 +76,78 @@ exports.updatePet = async (req, res, next) => {
 	}
 };
 
-// delete pet
+// delete pet (soft): body { delete_reason }
 exports.deletePet = async (req, res, next) => {
-    const pet_id = req.params.id;
     try {
         const io = req.io;
         const user = req.user;
+        const pet_id = req.params.id;
+        const reason = String(req.body?.delete_reason ?? "").trim();
+
+        if (!reason) {
+            return res.status(400).json({ message: "A delete reason is required." });
+        }
+        if (reason.length > 255) {
+            return res
+                .status(400)
+                .json({ message: "The delete reason is too long (255 characters max)." });
+        }
+
         const [pet] = await Pet.getById(pet_id);
-        await Pet.delete(pet_id);
+        if (!pet) {
+            return res
+                .status(404)
+                .json({ message: "This profile was not found or is already deleted." });
+        }
+
+        const { reminders, reservations } = await Pet.softDelete(pet_id, {
+            reason,
+            userId: user?.user_id,
+        });
 
         // emit socket
         io.emit("petDeleted", [pet, user]);
 
-        res.status(202).json({
+        res.status(200).json({
             message: "Pet profile has been deleted successfully!",
+            hidden_reminders: reminders,
+            hidden_reservations: reservations,
         });
+    } catch (error) {
+        next(error);
+    }
+};
+
+// deleted pets
+exports.getDeletedPets = async (req, res, next) => {
+    try {
+        const pets = await Pet.getDeleted();
+        res.status(200).send(pets);
+    } catch (error) {
+        next(error);
+    }
+};
+
+// restore a deleted pet
+exports.restorePet = async (req, res, next) => {
+    try {
+        const io = req.io;
+        const user = req.user;
+        const pet_id = req.params.id;
+
+        const restored = await Pet.restore(pet_id);
+        if (!restored) {
+            return res
+                .status(404)
+                .json({ message: "This profile was not found or is not deleted." });
+        }
+
+        const [pet] = await Pet.getById(pet_id);
+
+        // emit socket
+        io.emit("petRestored", [pet, user]);
+
+        res.status(200).send(pet);
     } catch (error) {
         next(error);
     }

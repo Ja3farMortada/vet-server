@@ -160,30 +160,56 @@ class Pet {
         }
     }
 
-    // delete
-    static async delete(id) {
-        const connection = await pool.getConnection();
-        try {
-            // begin transaction
-            await connection.beginTransaction();
+    // Soft delete: the profile, its medical history, media and invoices are
+    // kept; it only disappears from the app. Its reminders and reservations
+    // disappear too, because their queries skip deleted pets (see
+    // reminder.model.js, ReservationsModel.js), so restore() brings them back
+    // unchanged.
+    static async softDelete(id, { reason, userId }) {
+        moment.tz.setDefault("Asia/Beirut");
+        const [result] = await pool.query(
+            `UPDATE pets
+             SET is_deleted = 1, deleted_at = ?, deleted_by = ?, delete_reason = ?
+             WHERE pet_id = ? AND is_deleted = 0`,
+            [moment().format("YYYY-MM-DD HH:mm:ss"), userId || null, reason, id],
+        );
+        const [[{ reminders, reservations }]] = await pool.query(
+            `SELECT
+                (SELECT COUNT(*) FROM reminders WHERE pet_id = ?) AS reminders,
+                (SELECT COUNT(*) FROM reservations WHERE pet_id = ? AND is_deleted = 0) AS reservations`,
+            [id, id],
+        );
+        return {
+            deleted: result.affectedRows,
+            reminders: Number(reminders),
+            reservations: Number(reservations),
+        };
+    }
 
-            // delete from medical history
-            await connection.query(
-                "DELETE FROM medical_history WHERE pet_id = ?",
-                id,
-            );
+    // deleted profiles, newest first, with who deleted them
+    static async getDeleted() {
+        const query = `SELECT P.*, A.name, A.phone, A.phone_2, A.address, A.notes AS customer_notes,
+            U.first_name AS deleted_by_name,
+            (SELECT COUNT(*) FROM reminders R WHERE R.pet_id = P.pet_id) AS reminders_count,
+            (SELECT COUNT(*) FROM reservations V WHERE V.pet_id = P.pet_id AND V.is_deleted = 0) AS reservations_count
+		FROM pets P
+		LEFT JOIN accounts A ON P.customer_id_fk = A.account_id
+		LEFT JOIN users U ON U.user_id = P.deleted_by
+		WHERE P.is_deleted = 1
+		ORDER BY P.deleted_at IS NULL, P.deleted_at DESC, P.pet_id DESC`;
+        const [rows] = await pool.query(query);
+        return rows;
+    }
 
-            // delete transactions
-            await connection.query(`DELETE FROM pets WHERE pet_id = ?`, id);
-
-            // commit transaction
-            await connection.commit();
-        } catch (error) {
-            await connection.rollback();
-            throw error;
-        } finally {
-            connection.release();
-        }
+    // undo softDelete()
+    static async restore(id) {
+        const [result] = await pool.query(
+            `UPDATE pets
+             SET is_deleted = 0, deleted_at = NULL, deleted_by = NULL, delete_reason = NULL
+             WHERE pet_id = ? AND is_deleted = 1`,
+            [id],
+        );
+        return result.affectedRows;
     }
 
     // fetch history

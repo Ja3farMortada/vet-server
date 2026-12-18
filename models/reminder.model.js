@@ -18,6 +18,12 @@ const normalize = (row) => {
 
 const normalizeMany = (rows) => (Array.isArray(rows) ? rows.map(normalize) : rows);
 
+// A deleted pet profile takes its reminders with it: the lists below skip
+// reminders whose pet is deleted, so restoring the profile brings them back
+// untouched. Needs "LEFT JOIN pets P ON R.pet_id = P.pet_id". Reminders with
+// no pet (or a pet row that no longer exists) are kept, as before.
+const LIVE_PET = "COALESCE(P.is_deleted, 0) = 0";
+
 class Reminder {
 	// get all reminders (joined with pet + account info)
 	static async getAll() {
@@ -29,6 +35,7 @@ class Reminder {
 		FROM reminders R
 		LEFT JOIN pets P ON R.pet_id = P.pet_id
 		LEFT JOIN accounts A ON R.account_id = A.account_id
+		WHERE ${LIVE_PET}
 		ORDER BY R.due_date ASC`;
 		const [results] = await pool.query(query);
 		return normalizeMany(results);
@@ -91,6 +98,7 @@ class Reminder {
 		LEFT JOIN pets P ON R.pet_id = P.pet_id
 		LEFT JOIN accounts A ON R.account_id = A.account_id
 		WHERE R.is_completed = 0
+		AND ${LIVE_PET}
 		AND R.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL ? DAY)
 		ORDER BY R.due_date ASC`;
 		const [results] = await pool.query(query, [days]);
@@ -99,14 +107,20 @@ class Reminder {
 
 	// get reminders by pet
 	static async getByPetId(pet_id) {
-		const query = `SELECT * FROM reminders WHERE pet_id = ? ORDER BY due_date ASC`;
+		const query = `SELECT R.* FROM reminders R
+		LEFT JOIN pets P ON R.pet_id = P.pet_id
+		WHERE R.pet_id = ? AND ${LIVE_PET}
+		ORDER BY R.due_date ASC`;
 		const [results] = await pool.query(query, [pet_id]);
 		return normalizeMany(results);
 	}
 
 	// get reminders by account
 	static async getByAccountId(account_id) {
-		const query = `SELECT * FROM reminders WHERE account_id = ? ORDER BY due_date ASC`;
+		const query = `SELECT R.* FROM reminders R
+		LEFT JOIN pets P ON R.pet_id = P.pet_id
+		WHERE R.account_id = ? AND ${LIVE_PET}
+		ORDER BY R.due_date ASC`;
 		const [results] = await pool.query(query, [account_id]);
 		return normalizeMany(results);
 	}

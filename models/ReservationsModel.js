@@ -1,6 +1,12 @@
 const pool = require("../config/database");
 const Customer = require("../models/CustomersModel");
 
+// A deleted pet profile takes its reservations with it: the lists below skip
+// reservations whose pet is deleted, so restoring the profile brings them back
+// untouched (same as reminders, see reminder.model.js). Needs
+// "LEFT JOIN pets P ON R.pet_id = P.pet_id". Reservations with no pet are kept.
+const LIVE_PET = "COALESCE(P.is_deleted, 0) = 0";
+
 // ─── Migration (run once, manually) ──────────────────────────────────────────
 // Adds the per-reservation text colour. Defaulted to white so every existing
 // row stays legible without a backfill (safe migration).
@@ -24,7 +30,7 @@ class Reservation {
         LEFT JOIN accounts A ON R.customer_id_fk = A.account_id
         LEFT JOIN pets P ON R.pet_id = P.pet_id
         LEFT JOIN reservation_options O ON R.option_id = O.option_id
-        WHERE R.is_deleted = 0`;
+        WHERE R.is_deleted = 0 AND ${LIVE_PET}`;
         const [result] = await pool.query(query);
 
         return result;
@@ -50,6 +56,7 @@ class Reservation {
         LEFT JOIN accounts A ON R.customer_id_fk = A.account_id
         LEFT JOIN pets P ON R.pet_id = P.pet_id
         WHERE R.is_deleted = 0
+          AND ${LIVE_PET}
           AND (
             A.name LIKE ?
             OR P.pet_name LIKE ?
@@ -82,7 +89,7 @@ class Reservation {
         LEFT JOIN accounts A ON R.customer_id_fk = A.account_id
         LEFT JOIN pets P ON R.pet_id = P.pet_id
         LEFT JOIN reservation_options O ON R.option_id = O.option_id
-        WHERE R.is_deleted = 0 AND R.pet_id = ?
+        WHERE R.is_deleted = 0 AND R.pet_id = ? AND ${LIVE_PET}
         ORDER BY R.start DESC`;
         const [result] = await pool.query(query, [pet_id]);
 
